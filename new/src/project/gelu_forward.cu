@@ -4,15 +4,16 @@
 #include <iostream>
 #include "project.h"
 
+// Version 1: one thread per element (map pattern), GPT-2 tanh approximation.
 __global__ static void gelu_forward_kernel(float* out, const float* inp, int N) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
+
     if(i < N){
         constexpr float sqrt_2_over_pi = 0.7978845608028654f;
 
         float x = inp[i];
         float cube = 0.044715f * x * x * x;
         out[i] = 0.5f * x *(1.0f + tanhf(sqrt_2_over_pi * (x + cube)));
-    }
 }
 
 void gelu_forward(const int version, float* d_out, const float* d_inp, const int N) {

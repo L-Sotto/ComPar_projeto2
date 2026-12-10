@@ -16,6 +16,11 @@
 
 #define MAX_T 256  // must be >= the T used at launch; bump if you need a longer sequence
 
+// Version 1: one thread per query (b, h, t). Each thread does, for its own
+// query, what the CPU reference does inside its three outer loops:
+//   1) scores against keys 0..t (causal), scaled by 1/sqrt(HS)
+//   2) softmax over those scores (max, exp + sum)
+//   3) weighted sum of the values 0..t
 __global__ static void attention_forward_kernel(float* out, const float* q, const float* k,
                                            const float* v, int B, int T, int NH, int HS) {
     
@@ -26,10 +31,10 @@ __global__ static void attention_forward_kernel(float* out, const float* q, cons
         return;
     } 
 
+
     int t = idx % T;
     int h = (idx / T) % NH;
     int b = idx / (T * NH);
-
     
     int q_offset = ((b * T + t) * NH + h) * HS;
 
@@ -76,6 +81,7 @@ __global__ static void attention_forward_kernel(float* out, const float* q, cons
         }
 
         out[out_offset + d] = result;
+
     }
 }
 
@@ -104,4 +110,3 @@ void attention_forward(const int version, float* d_out, const float* d_q, const 
     }
     CUDA_CHECK(cudaGetLastError());
 }
-
