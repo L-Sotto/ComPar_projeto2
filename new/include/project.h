@@ -1,6 +1,6 @@
 #ifndef COMPAR2627_TRANSFORMER_CUDA_H
 #define COMPAR2627_TRANSFORMER_CUDA_H
-
+#include <cuda_runtime.h>
 #ifdef CHECK
 #include <cstdlib>
 #include <iostream>
