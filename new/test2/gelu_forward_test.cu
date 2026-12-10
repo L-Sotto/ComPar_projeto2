@@ -26,7 +26,7 @@ static void gelue_test(const int version) {
     gelu_forward(version, d_out, d_inp, N);
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(h_out, d_out, N * sizeof(float), cudaMemcpyDeviceToHost));
-    check_tensor(h_out, h_ref, N, 1e-3f, "gelu_forward");
+    EXPECT_TRUE(check_tensor(h_out, h_ref, N, 1e-3f, "gelu_forward"));
 
     cudaEvent_t start, stop;
     cudaEventCreate(&start);
