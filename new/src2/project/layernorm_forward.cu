@@ -7,9 +7,35 @@
 #include <iostream>
 #include "project.h"
 
+// Version 1: one thread per row. Each thread runs, for its own row, the same
+// three loops as the CPU reference (mean, variance, normalize + affine).
 __global__ static void layernorm_forward_kernel(float* out, const float* inp,
                                            const float* weight, const float* bias,
                                            int rows, int C, float eps) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+
+    const float* x = inp + r * C;
+    float* y = out + r * C;
+
+    // 1) mean
+    float mean = 0.0f;
+    for (int c = 0; c < C; c++) mean += x[c];
+    mean /= static_cast<float>(C);
+
+    // 2) variance
+    float var = 0.0f;
+    for (int c = 0; c < C; c++) {
+        float d = x[c] - mean;
+        var += d * d;
+    }
+    var /= static_cast<float>(C);
+    float rstd = 1.0f / sqrtf(var + eps);
+
+    // 3) normalize, then scale and shift
+    for (int c = 0; c < C; c++) {
+        y[c] = (x[c] - mean) * rstd * weight[c] + bias[c];
+    }
 }
 
 
@@ -31,4 +57,3 @@ void layernorm_forward(const int version, float* d_out, const float* d_inp,
     }
     CUDA_CHECK(cudaGetLastError());
 }
-

@@ -4,8 +4,14 @@
 #include <iostream>
 #include "project.h"
 
+// Version 1: one thread per element (map pattern).
 __global__ static void residual_forward_kernel(float* out, const float* a, const float* b, int N) {
-
+    // Global thread index: block number * block size + position inside the block.
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    // The grid is rounded up, so the last block may have extra threads.
+    if (i < N) {
+        out[i] = a[i] + b[i];
+    }
 }
 
 

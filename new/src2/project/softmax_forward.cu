@@ -9,8 +9,33 @@
 #include "project.h"
 
 
+// Version 1: one thread per row. Same three steps as the CPU reference:
+// row maximum, exponentials and their sum, then divide by the sum.
 __global__ static void softmax_forward_kernel(float* out, const float* inp, int rows, int C) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
 
+    const float* x = inp + r * C;
+    float* y = out + r * C;
+
+    // 1) row maximum (subtracting it keeps expf from overflowing)
+    float maxv = x[0];
+    for (int c = 1; c < C; c++) {
+        if (x[c] > maxv) maxv = x[c];
+    }
+
+    // 2) exponentials and their sum
+    float sum = 0.0f;
+    for (int c = 0; c < C; c++) {
+        float e = expf(x[c] - maxv);
+        y[c] = e;
+        sum += e;
+    }
+
+    // 3) normalize so the row sums to 1
+    for (int c = 0; c < C; c++) {
+        y[c] /= sum;
+    }
 }
 
 void softmax_forward(const int version, float* d_out, const float* d_inp, const int rows, const int C) {
