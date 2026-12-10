@@ -16,7 +16,7 @@ foreach(TARGET_NAME ${TEST_TARGETS})
             ${CMAKE_SOURCE_DIR}/src/common/rng.cpp
             ${CMAKE_SOURCE_DIR}/src/common/check_tensor.cpp
             )
-    target_link_libraries(${TARGET_NAME}_test PRIVATE ${GTEST_BOTH_LIBRARIES})
+    target_link_libraries(${TARGET_NAME}_test PRIVATE ${GTEST_BOTH_LIBRARIES} CUDA::cudart)
 endforeach()
 
 

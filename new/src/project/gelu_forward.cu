@@ -14,6 +14,7 @@ __global__ static void gelu_forward_kernel(float* out, const float* inp, int N) 
         float x = inp[i];
         float cube = 0.044715f * x * x * x;
         out[i] = 0.5f * x *(1.0f + tanhf(sqrt_2_over_pi * (x + cube)));
+    }
 }
 
 void gelu_forward(const int version, float* d_out, const float* d_inp, const int N) {

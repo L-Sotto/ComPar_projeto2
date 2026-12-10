@@ -35,6 +35,7 @@ __global__ static void layernorm_forward_kernel(float* out, const float* inp,con
     }
 
     float mean = partial[0] / C;
+    __syncthreads(); // all threads must read partial[0] before it is overwritten below
 
     
     float local_var = 0.0f;

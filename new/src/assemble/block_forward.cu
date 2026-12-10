@@ -9,11 +9,24 @@
 // project.h. Once you've implemented and validated your optimized kernels
 // individually, swap them in here by changing the version argument.
 //
-// Usage: block_forward [version] [gpu|cpu]
-//   version  kernel version passed to every launcher (default 1)
-//   gpu      (default) time the GPU forward pass, then check its output
-//            against the CPU reference chain (the check is not timed)
-//   cpu      time the CPU reference chain only (the baseline for speedups)
+// Usage: block_forward [version] [gpu|cpu] [pipeline]
+//   version   kernel version passed to every launcher (default 1)
+//   gpu       (default) time the GPU forward pass, then check its output
+//             against the CPU reference chain (the check is not timed)
+//   cpu       time the CPU reference chain only (the baseline for speedups)
+//   pipeline  which version of the GPU pipeline to run (default 0):
+//     0  original pipeline as given: one launch per op, Q/K/V split with
+//        three cudaMemcpy2D copies
+//     1  = 0, but attention reads Q, K and V directly from the [ROWS, 3*C]
+//        QKV buffer, so the three split copies disappear
+//     2  = 1, plus kernel fusion: residual add + LN2 in a single kernel
+//     3  = 2, with every op on one explicit stream, captured once into a
+//        CUDA Graph and replayed (one launch per forward pass)
+//     4  = 2, with the batch split in two halves running on two CUDA
+//        streams (each with its own cuBLAS handle) so they can overlap
+//   Pipelines 3 and 4 use their own stream-aware copies of the kernels
+//   (the launchers in project.h always use the default stream), so the
+//   kernel version argument only applies to pipelines 0-2.
 
 #include <algorithm>
 #include <chrono>
@@ -32,9 +45,15 @@ static constexpr int B = 8, T = 128, C = 256, NH = 4, HS = C / NH, FFN = 4 * C;
 static constexpr int ROWS = B * T;
 static constexpr float EPS = 1e-5f;
 
-// Number of timed GPU forward passes (after one untimed warm-up pass,
-// which absorbs one-off costs such as cuBLAS initialization).
-static constexpr int GPU_REPS = 10;
+// Number of timed GPU forward passes, after GPU_WARMUP untimed passes that
+// absorb one-off costs (cuBLAS initialization) and let the GPU reach its
+// working clock. The original values (10 timed, 1 warm-up) gave timings
+// that varied by up to 20% between runs on a Tesla T4.
+static constexpr int GPU_REPS = 200;
+static constexpr int GPU_WARMUP = 20;
+
+// Number of pipeline versions (see the header comment).
+static constexpr int NUM_PIPELINES = 5;
 
 // Input and weights, shared by the GPU and CPU pipelines.
 namespace {
@@ -144,6 +163,145 @@ static void free_gpu_buffers(const GpuBuffers &b) {
     for (float *p: all) CUDA_CHECK(cudaFree(p));
 }
 
+// ======================================================================
+// Pipeline kernels (Phase 2). They take a stream so that they can be
+// placed on any stream and captured into a CUDA Graph.
+// ======================================================================
+
+#define PIPE_BLOCK 128   // threads per block for the row kernels (power of two)
+#define PIPE_MAX_T 256   // longest sequence supported by the attention kernel
+static_assert(T <= PIPE_MAX_T, "T exceeds PIPE_MAX_T");
+
+// Sum of v over the whole block (tree reduction in shared memory).
+// sh must hold blockDim.x floats. Every thread gets the result.
+__device__ static float pipe_block_sum(float v, float* sh) {
+    int tid = threadIdx.x;
+    sh[tid] = v;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+        if (tid < stride) sh[tid] += sh[tid + stride];
+        __syncthreads();
+    }
+    float total = sh[0];
+    __syncthreads(); // everyone reads sh[0] before sh is reused
+    return total;
+}
+
+// LayerNorm, one block per row (same algorithm as the LayerNorm launcher).
+__global__ static void pipe_layernorm_kernel(float* out, const float* inp, const float* weight,
+                                             const float* bias, int C_, float eps) {
+    __shared__ float sh[PIPE_BLOCK];
+    const float* x = inp + static_cast<std::size_t>(blockIdx.x) * C_;
+    float* y = out + static_cast<std::size_t>(blockIdx.x) * C_;
+
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < C_; c += blockDim.x) s += x[c];
+    float mean = pipe_block_sum(s, sh) / C_;
+
+    float v = 0.0f;
+    for (int c = threadIdx.x; c < C_; c += blockDim.x) { float d = x[c] - mean; v += d * d; }
+    float rstd = rsqrtf(pipe_block_sum(v, sh) / C_ + eps);
+
+    for (int c = threadIdx.x; c < C_; c += blockDim.x) y[c] = (x[c] - mean) * rstd * weight[c] + bias[c];
+}
+
+// Kernel fusion: residual add followed by LayerNorm, one block per row.
+// Writes both resid = a + b (needed again by the last residual add) and
+// ln_out = LayerNorm(resid). Saves one launch and one full read of resid.
+__global__ static void pipe_residual_layernorm_kernel(float* resid, float* ln_out, const float* a,
+                                                      const float* b, const float* weight,
+                                                      const float* bias, int C_, float eps) {
+    __shared__ float sh[PIPE_BLOCK];
+    std::size_t off = static_cast<std::size_t>(blockIdx.x) * C_;
+    const float* ar = a + off;
+    const float* br = b + off;
+    float* rr = resid + off;
+    float* yr = ln_out + off;
+
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < C_; c += blockDim.x) {
+        float r = ar[c] + br[c];
+        rr[c] = r;     // each thread later re-reads only the elements it wrote itself
+        s += r;
+    }
+    float mean = pipe_block_sum(s, sh) / C_;
+
+    float v = 0.0f;
+    for (int c = threadIdx.x; c < C_; c += blockDim.x) { float d = rr[c] - mean; v += d * d; }
+    float rstd = rsqrtf(pipe_block_sum(v, sh) / C_ + eps);
+
+    for (int c = threadIdx.x; c < C_; c += blockDim.x) yr[c] = (rr[c] - mean) * rstd * weight[c] + bias[c];
+}
+
+// Attention reading Q, K and V straight from the QKV projection output
+// ([rows, 3*C]: Q in columns [0, C), K in [C, 2C), V in [2C, 3C)), so no
+// split copies are needed. One thread per query (b, h, t), causal.
+// All indices fit in an int (at most ROWS * 3 * C), so 32-bit arithmetic is
+// used: 64-bit integer multiplies in the inner loops are slow on the GPU.
+__global__ static void pipe_attention_qkv_kernel(float* out, const float* qkv,
+                                                 int B_, int T_, int NH_, int HS_) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B_ * NH_ * T_) return;
+    int t = idx % T_;
+    int h = (idx / T_) % NH_;
+    int b = idx / (T_ * NH_);
+
+    int C_ = NH_ * HS_;
+    int ld = 3 * C_;                       // row stride of the QKV buffer
+    float scale = 1.0f / sqrtf(static_cast<float>(HS_));
+    const float* qt = qkv + (b * T_ + t) * ld + h * HS_;
+    const float* k_base = qkv + (b * T_) * ld + C_ + h * HS_;      // K row of position 0
+    const float* v_base = qkv + (b * T_) * ld + 2 * C_ + h * HS_;  // V row of position 0
+
+    float scores[PIPE_MAX_T];
+    float maxv = -1e30f;
+    for (int t2 = 0; t2 <= t; t2++) {
+        const float* kt2 = k_base + t2 * ld;
+        float dot = 0.0f;
+        for (int s = 0; s < HS_; s++) dot += qt[s] * kt2[s];
+        dot *= scale;
+        scores[t2] = dot;
+        if (dot > maxv) maxv = dot;
+    }
+    float sum = 0.0f;
+    for (int t2 = 0; t2 <= t; t2++) { float e = expf(scores[t2] - maxv); scores[t2] = e; sum += e; }
+    for (int t2 = 0; t2 <= t; t2++) scores[t2] /= sum;
+
+    float* ot = out + (b * T_ + t) * C_ + h * HS_;
+    for (int s = 0; s < HS_; s++) {
+        float acc = 0.0f;
+        for (int t2 = 0; t2 <= t; t2++) acc += scores[t2] * v_base[t2 * ld + s];
+        ot[s] = acc;
+    }
+}
+
+__global__ static void pipe_gelu_kernel(float* out, const float* inp, int N) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) {
+        const float sqrt_2_over_pi = 0.7978845608028654f;
+        float x = inp[i];
+        float cube = 0.044715f * x * x * x;
+        out[i] = 0.5f * x * (1.0f + tanhf(sqrt_2_over_pi * (x + cube)));
+    }
+}
+
+__global__ static void pipe_residual_kernel(float* out, const float* a, const float* b, int N) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) out[i] = a[i] + b[i];
+}
+
+// Host helpers that launch the pipeline kernels on a given stream.
+static void pipe_attention(cudaStream_t s, float* out, const float* qkv, int nb) {
+    const int total = nb * NH * T, block = 128, grid = (total + block - 1) / block;
+    pipe_attention_qkv_kernel<<<grid, block, 0, s>>>(out, qkv, nb, T, NH, HS);
+}
+
+static void pipe_residual_layernorm(cudaStream_t s, float* resid, float* ln_out, const float* a,
+                                    const float* b, const float* w, const float* bias, int nrows) {
+    pipe_residual_layernorm_kernel<<<nrows, PIPE_BLOCK, 0, s>>>(resid, ln_out, a, b, w, bias, C, EPS);
+}
+
+// Pipeline 0: the original pipeline, as given.
 // One forward pass on the GPU. Input and weights in `d` (device
 // pointers); result left in b.resid2. Does not end with a device
 // synchronization: callers must synchronize before reading the result.
@@ -172,11 +330,63 @@ static void gpu_forward(int version, cublasHandle_t cublas, const Params &d, con
     residual_forward(version, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
 }
 
+// Pipeline 1: no Q/K/V split copies (attention reads the QKV buffer).
+static void gpu_forward_p1(int version, cublasHandle_t cublas, const Params &d, const GpuBuffers &b) {
+    layernorm_forward(version, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
+    linear_forward_cublas(cublas, b.qkv, b.ln1_out, d.qkv_w, ROWS, C, 3 * C);
+    pipe_attention(0, b.attn_out, b.qkv, B);
+    linear_forward_cublas(cublas, b.attn_proj_out, b.attn_out, d.attn_proj_w, ROWS, C, C);
+    residual_forward(version, b.resid1, d.x, b.attn_proj_out, ROWS * C);
+    layernorm_forward(version, b.ln2_out, b.resid1, d.ln2_w, d.ln2_b, ROWS, C, EPS);
+    linear_forward_cublas(cublas, b.ffn1_out, b.ln2_out, d.ffn1_w, ROWS, C, FFN);
+    gelu_forward(version, b.gelu_out, b.ffn1_out, ROWS * FFN);
+    linear_forward_cublas(cublas, b.ffn2_out, b.gelu_out, d.ffn2_w, ROWS, FFN, C);
+    residual_forward(version, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
+}
+
+// Pipeline 2: pipeline 1 + fused residual add and LN2.
+static void gpu_forward_p2(int version, cublasHandle_t cublas, const Params &d, const GpuBuffers &b) {
+    layernorm_forward(version, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
+    linear_forward_cublas(cublas, b.qkv, b.ln1_out, d.qkv_w, ROWS, C, 3 * C);
+    pipe_attention(0, b.attn_out, b.qkv, B);
+    linear_forward_cublas(cublas, b.attn_proj_out, b.attn_out, d.attn_proj_w, ROWS, C, C);
+    pipe_residual_layernorm(0, b.resid1, b.ln2_out, d.x, b.attn_proj_out, d.ln2_w, d.ln2_b, ROWS);
+    linear_forward_cublas(cublas, b.ffn1_out, b.ln2_out, d.ffn1_w, ROWS, C, FFN);
+    gelu_forward(version, b.gelu_out, b.ffn1_out, ROWS * FFN);
+    linear_forward_cublas(cublas, b.ffn2_out, b.gelu_out, d.ffn2_w, ROWS, FFN, C);
+    residual_forward(version, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
+}
+
+// The pipeline-2 chain for the sequences [b0, b0 + nb) of the batch, with
+// every operation on stream s (the cuBLAS handle must already be bound to
+// s with cublasSetStream). Used by pipelines 3 (all of the batch, inside a
+// CUDA Graph) and 4 (half of the batch per stream).
+static void gpu_forward_rows(cudaStream_t s, cublasHandle_t h, const Params &d, const GpuBuffers &b,
+                             int b0, int nb) {
+    const std::size_t r0 = static_cast<std::size_t>(b0) * T;   // first row
+    const int nrows = nb * T;
+    const int ew_block = 256;
+
+    pipe_layernorm_kernel<<<nrows, PIPE_BLOCK, 0, s>>>(b.ln1_out + r0 * C, d.x + r0 * C, d.ln1_w, d.ln1_b, C, EPS);
+    linear_forward_cublas(h, b.qkv + r0 * 3 * C, b.ln1_out + r0 * C, d.qkv_w, nrows, C, 3 * C);
+    pipe_attention(s, b.attn_out + r0 * C, b.qkv + r0 * 3 * C, nb);
+    linear_forward_cublas(h, b.attn_proj_out + r0 * C, b.attn_out + r0 * C, d.attn_proj_w, nrows, C, C);
+    pipe_residual_layernorm(s, b.resid1 + r0 * C, b.ln2_out + r0 * C, d.x + r0 * C,
+                            b.attn_proj_out + r0 * C, d.ln2_w, d.ln2_b, nrows);
+    linear_forward_cublas(h, b.ffn1_out + r0 * FFN, b.ln2_out + r0 * C, d.ffn1_w, nrows, C, FFN);
+    const int n_ffn = nrows * FFN;
+    pipe_gelu_kernel<<<(n_ffn + ew_block - 1) / ew_block, ew_block, 0, s>>>(b.gelu_out + r0 * FFN, b.ffn1_out + r0 * FFN, n_ffn);
+    linear_forward_cublas(h, b.ffn2_out + r0 * C, b.gelu_out + r0 * FFN, d.ffn2_w, nrows, FFN, C);
+    const int n_c = nrows * C;
+    pipe_residual_kernel<<<(n_c + ew_block - 1) / ew_block, ew_block, 0, s>>>(b.resid2 + r0 * C, b.resid1 + r0 * C, b.ffn2_out + r0 * C, n_c);
+}
+
 // Copies the inputs to the device, times the GPU forward pass and copies
 // the result back into `out` (ROWS*C floats). The timed region is the
 // forward pass only (device input -> device output): allocation, the
-// host<->device transfers and the warm-up pass are excluded.
-static void run_gpu(int version, const Params &h, float *out) {
+// host<->device transfers, the warm-up pass and the graph capture are
+// excluded.
+static void run_gpu(int version, int pipeline, const Params &h, float *out) {
     Params d{
         to_device(h.x, ROWS * C),
         to_device(h.ln1_w, C),
@@ -193,23 +403,74 @@ static void run_gpu(int version, const Params &h, float *out) {
     cublasHandle_t cublas;
     cublasCreate(&cublas);
 
+    // Streams and cuBLAS handles for pipelines 3 and 4 (one per stream).
+    cudaStream_t streams[2] = {nullptr, nullptr};
+    cublasHandle_t handles[2] = {nullptr, nullptr};
+    if (pipeline >= 3) {
+        for (int i = 0; i < 2; i++) {
+            CUDA_CHECK(cudaStreamCreate(&streams[i]));
+            cublasCreate(&handles[i]);
+            cublasSetStream(handles[i], streams[i]);
+        }
+    }
+
+    // Pipeline 3: run the chain once on its stream (lets cuBLAS set itself
+    // up), then capture it into a CUDA Graph. Not timed.
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    if (pipeline == 3) {
+        gpu_forward_rows(streams[0], handles[0], d, b, 0, B);
+        CUDA_CHECK(cudaStreamSynchronize(streams[0]));
+        CUDA_CHECK(cudaStreamBeginCapture(streams[0], cudaStreamCaptureModeRelaxed));
+        gpu_forward_rows(streams[0], handles[0], d, b, 0, B);
+        CUDA_CHECK(cudaStreamEndCapture(streams[0], &graph));
+#if CUDART_VERSION >= 12000
+        CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, 0));
+#else
+        CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+#endif
+    }
+
+    auto forward = [&]() {
+        switch (pipeline) {
+            case 0: gpu_forward(version, cublas, d, b); break;
+            case 1: gpu_forward_p1(version, cublas, d, b); break;
+            case 2: gpu_forward_p2(version, cublas, d, b); break;
+            case 3: CUDA_CHECK(cudaGraphLaunch(graph_exec, streams[0])); break;
+            default: // 4: half of the batch on each stream
+                gpu_forward_rows(streams[0], handles[0], d, b, 0, B / 2);
+                gpu_forward_rows(streams[1], handles[1], d, b, B / 2, B - B / 2);
+                break;
+        }
+    };
+
     // Warm-up (untimed).
-    gpu_forward(version, cublas, d, b);
+    for (int i = 0; i < GPU_WARMUP; i++) forward();
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    // The events are recorded on the default stream; the streams created
+    // above are blocking streams, so the events also wait for their work.
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start));
-    for (int i = 0; i < GPU_REPS; i++) gpu_forward(version, cublas, d, b);
+    for (int i = 0; i < GPU_REPS; i++) forward();
     CUDA_CHECK(cudaEventRecord(stop));
     CUDA_CHECK(cudaEventSynchronize(stop));
     float ms = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (version %d): %.4f ms/forward pass (avg over %d)\n", version, ms / GPU_REPS, GPU_REPS);
+    printf("GPU (version %d, pipeline %d): %.4f ms/forward pass (avg over %d)\n",
+           version, pipeline, ms / GPU_REPS, GPU_REPS);
 
+    CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(out, b.resid2, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));
 
+    if (graph_exec) CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
+    if (graph) CUDA_CHECK(cudaGraphDestroy(graph));
+    for (int i = 0; i < 2; i++) {
+        if (handles[i]) cublasDestroy(handles[i]);
+        if (streams[i]) CUDA_CHECK(cudaStreamDestroy(streams[i]));
+    }
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
     cublasDestroy(cublas);
@@ -264,16 +525,18 @@ static void cpu_forward(const Params &h, float *out) {
 }
 
 static void usage(const char *prog) {
-    std::cerr << "Usage: " << prog << " [version] [gpu|cpu]" << std::endl;
+    std::cerr << "Usage: " << prog << " [version] [gpu|cpu] [pipeline 0-" << NUM_PIPELINES - 1 << "]" << std::endl;
     std::exit(1);
 }
 
 int main(int argc, char **argv) {
-    if (argc > 3) usage(argv[0]);
+    if (argc > 4) usage(argv[0]);
     const int version = (argc > 1) ? std::stoi(argv[1]) : 1;
     std::string device = (argc > 2) ? argv[2] : "gpu";
     std::transform(device.begin(), device.end(), device.begin(), ::tolower);
     if (device != "gpu" && device != "cpu") usage(argv[0]);
+    const int pipeline = (argc > 3) ? std::stoi(argv[3]) : 0;
+    if (pipeline < 0 || pipeline >= NUM_PIPELINES) usage(argv[0]);
 
     // Keep the pipeline inputs reproducible; the fixed seed is intentional.
     std::srand(1234); // NOLINT(cert-msc51-cpp)
@@ -290,7 +553,7 @@ int main(int argc, char **argv) {
     }
     else {
         float *gpu_out = host_alloc(ROWS * C);
-        run_gpu(version, h, gpu_out);
+        run_gpu(version, pipeline, h, gpu_out);
 
         // Correctness check against the CPU reference (untimed).
         // Looser tolerance than the per-kernel tests (1e-3/1e-4): floating-point
