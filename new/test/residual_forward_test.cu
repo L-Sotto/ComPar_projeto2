@@ -6,7 +6,7 @@
 #include "reference.h"
 
 static void residual_forward_test(const int version) {
-    constexpr int N = 1 << 20;
+    constexpr int N = (1 << 20)+3;
     // Keep the test inputs reproducible; the fixed seed is intentional.
     std::srand(1234); // NOLINT(cert-msc51-cpp)
 
@@ -53,3 +53,7 @@ TEST(ResidualForward, V1) {
     residual_forward_test(version);
 }
 
+TEST(ResidualForward, V2) {
+    constexpr auto version = 2;
+    residual_forward_test(version);
+}

@@ -8,7 +8,7 @@
 #include "reference.h"
 
 static void gelue_test(const int version) {
-    constexpr int N = 1 << 20; // 1M elements; big enough that timing isn't launch-overhead-dominated
+    constexpr int N = (1 << 20) +3; // 1M elements; big enough that timing isn't launch-overhead-dominated
     // Keep the test inputs reproducible; the fixed seed is intentional.
     std::srand(1234); // NOLINT(cert-msc51-cpp)
 
@@ -48,5 +48,10 @@ static void gelue_test(const int version) {
 
 TEST(Gelu, V1) {
     constexpr auto version = 1;
+    gelue_test(version);
+}
+
+TEST(Gelu, V2){
+    constexpr auto version = 2;
     gelue_test(version);
 }
