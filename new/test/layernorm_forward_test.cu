@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <chrono>
 #include <gtest/gtest.h>
 
 #include "project.h"
@@ -21,7 +22,14 @@ static void layernorm_forward_test(const int version) {
     fill_random(h_inp, N, -2.0f, 2.0f);
     fill_random(h_w, C, 0.5f, 1.5f);
     fill_random(h_b, C, -0.5f, 0.5f);
-    layernorm_forward_cpu(h_ref, h_inp, h_w, h_b, rows, C, eps);
+    // CPU reference, also timed (average of cpu_reps runs) for the CPU vs GPU comparison
+    constexpr int cpu_reps = 5;
+    const auto cpu_t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < cpu_reps; r++)
+        layernorm_forward_cpu(h_ref, h_inp, h_w, h_b, rows, C, eps);
+    const auto cpu_t1 = std::chrono::steady_clock::now();
+    printf("CPU reference: %.4f ms (avg over %d)\n",
+           std::chrono::duration<double, std::milli>(cpu_t1 - cpu_t0).count() / cpu_reps, cpu_reps);
 
     float *d_inp, *d_w, *d_b, *d_out;
     CUDA_CHECK(cudaMalloc(&d_inp, N * sizeof(float)));

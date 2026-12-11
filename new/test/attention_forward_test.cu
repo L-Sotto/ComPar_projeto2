@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <chrono>
 #include <gtest/gtest.h>
 
 #include "project.h"
@@ -23,7 +24,14 @@ static void attention_forward_test(const int version) {
     fill_random(h_q, N, -1.0f, 1.0f);
     fill_random(h_k, N, -1.0f, 1.0f);
     fill_random(h_v, N, -1.0f, 1.0f);
-    attention_forward_cpu(h_ref, h_q, h_k, h_v, B, T, NH, HS);
+    // CPU reference, also timed (average of cpu_reps runs) for the CPU vs GPU comparison
+    constexpr int cpu_reps = 5;
+    const auto cpu_t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < cpu_reps; r++)
+        attention_forward_cpu(h_ref, h_q, h_k, h_v, B, T, NH, HS);
+    const auto cpu_t1 = std::chrono::steady_clock::now();
+    printf("CPU reference: %.4f ms (avg over %d)\n",
+           std::chrono::duration<double, std::milli>(cpu_t1 - cpu_t0).count() / cpu_reps, cpu_reps);
 
     float *d_q, *d_k, *d_v, *d_out;
     CUDA_CHECK(cudaMalloc(&d_q, N * sizeof(float)));
